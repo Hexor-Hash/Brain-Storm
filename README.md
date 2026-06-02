@@ -2,6 +2,12 @@
 
 > A blockchain education platform built on the **Stellar network**, delivering verifiable on-chain credentials and token-based learning incentives.
 
+[![CI](https://github.com/BrainTease/Brain-Storm/actions/workflows/ci.yml/badge.svg)](https://github.com/BrainTease/Brain-Storm/actions/workflows/ci.yml)
+[![Contracts](https://github.com/BrainTease/Brain-Storm/actions/workflows/contracts.yml/badge.svg)](https://github.com/BrainTease/Brain-Storm/actions/workflows/contracts.yml)
+[![Security Scanning](https://github.com/BrainTease/Brain-Storm/actions/workflows/security-scanning.yml/badge.svg)](https://github.com/BrainTease/Brain-Storm/actions/workflows/security-scanning.yml)
+[![Code Quality Gates](https://github.com/BrainTease/Brain-Storm/actions/workflows/code-quality-gates.yml/badge.svg)](https://github.com/BrainTease/Brain-Storm/actions/workflows/code-quality-gates.yml)
+[![Performance Regression Testing](https://github.com/BrainTease/Brain-Storm/actions/workflows/performance-regression-testing.yml/badge.svg)](https://github.com/BrainTease/Brain-Storm/actions/workflows/performance-regression-testing.yml)
+
 ---
 
 ## Overview
@@ -9,6 +15,12 @@
 Brain-Storm is a full-stack, monorepo education platform that leverages the Stellar blockchain to issue tamper-proof credentials when learners complete courses. It is a rebranded and extended fork of the StrellerMinds project by [StarkMindsHQ](https://github.com/StarkMindsHQ), adapted for a broader brain-storm and vocational training audience.
 
 The platform combines a modern web frontend, a scalable REST API backend, and a suite of Soroban smart contracts — all living in a single monorepo for streamlined development and deployment.
+
+## Architecture
+
+![Brain-Storm System Architecture](./docs/architecture.svg)
+
+> Full diagram with data-flow annotations: [`docs/architecture.md`](./docs/architecture.md)
 
 ---
 
@@ -25,6 +37,10 @@ brain-storm/
 │   └── shared/            # RBAC & shared utilities (Rust/Soroban)
 ├── scripts/               # Build and deploy scripts
 ├── docs/                  # Extended documentation
+│   ├── api-rate-limiting.md
+│   ├── community-moderation.md
+│   ├── catastrophic-recovery.md
+│   └── kyc-verification.md
 ├── .github/workflows/     # CI/CD pipelines
 ├── Cargo.toml             # Rust workspace
 ├── package.json           # Node.js workspace root
@@ -229,17 +245,19 @@ All API endpoints are prefixed with `/v1` for versioning.
 
 **Interactive API Documentation:**
 - Local: `http://localhost:3000/api/docs`
-- Production: [https://nonso-eze.github.io/Brain-Storm/](https://nonso-eze.github.io/Brain-Storm/) (to be deployed)
+- Production: [https://nonso-eze.github.io/Brain-Storm/](https://nonso-eze.github.io/Brain-Storm/)
 
 ---
 
 ## CI/CD
 
-GitHub Actions workflows in `.github/workflows/ci.yml` run on every push and PR:
+GitHub Actions workflows in `.github/workflows/` run on every push and PR:
 
-- **Backend**: install → build → test
-- **Frontend**: install → build
+- **Backend**: install → build → test → lint
+- **Frontend**: install → build → lint
 - **Contracts**: `cargo test` → `cargo fmt --check` → `cargo clippy`
+- **API Docs**: auto-deploy Swagger UI to GitHub Pages on push to `main`
+- **Release**: semantic versioning via release-please, auto-generated `CHANGELOG.md`
 
 ---
 
@@ -255,10 +273,10 @@ GitHub Actions workflows in `.github/workflows/ci.yml` run on every push and PR:
 
 ## Stellar & Soroban Resources
 
-- [Stellar Documentation](https://developers.stellar.org)
-- [Soroban Smart Contracts](https://soroban.stellar.org)
-- [Stellar Laboratory](https://laboratory.stellar.org)
-- [Stellar Discord](https://discord.gg/stellardev)
+- [Stellar Documentation](https://developers.stellar.org),
+- [Soroban Smart Contracts](https://soroban.stellar.org),
+- [Stellar Laboratory](https://laboratory.stellar.org),
+- [Stellar Discord](https://discord.gg/stellardev).
 
 ---
 

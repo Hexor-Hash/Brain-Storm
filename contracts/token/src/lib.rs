@@ -3,6 +3,12 @@ use soroban_sdk::{
     contract, contractimpl, contracttype, symbol_short, Address, Env, String, Symbol,
 };
 
+pub mod staking;
+pub mod airdrop;
+
+#[cfg(test)]
+mod fuzz_tests;
+
 // =============================================================================
 // Storage keys
 // =============================================================================
@@ -14,7 +20,11 @@ pub enum DataKey {
     Allowance(Address, Address), // (owner, spender)
     TotalSupply,
     Vesting(Address),
-    Locked,                       // reentrancy guard
+    Locked, // reentrancy guard
+    BurnStats,
+    VestingV2(Address, u32),     // (beneficiary, schedule_id)
+    VestingScheduleCount(Address), // count of schedules per beneficiary
+    VestingAnalytics,
 }
 
 // =============================================================================
@@ -30,6 +40,35 @@ pub struct VestingSchedule {
     pub cliff_ledger: u32,
     pub end_ledger: u32,
     pub claimed: i128,
+}
+
+#[contracttype]
+#[derive(Clone)]
+pub struct BurnStats {
+    pub total_burned: i128,
+    pub burn_count: u32,
+}
+
+#[contracttype]
+#[derive(Clone)]
+pub struct VestingScheduleV2 {
+    pub id: u32,
+    pub beneficiary: Address,
+    pub total_amount: i128,
+    pub start_ledger: u32,
+    pub cliff_ledger: u32,
+    pub end_ledger: u32,
+    pub claimed: i128,
+    pub vesting_type: u8, // 0 = linear, 1 = step
+    pub step_count: u32,  // for step vesting
+}
+
+#[contracttype]
+#[derive(Clone)]
+pub struct VestingAnalytics {
+    pub total_vested: i128,
+    pub total_claimed: i128,
+    pub active_schedules: u32,
 }
 
 // =============================================================================
@@ -88,9 +127,7 @@ fn get_total_supply(env: &Env) -> i128 {
 }
 
 fn set_total_supply(env: &Env, amount: i128) {
-    env.storage()
-        .instance()
-        .set(&DataKey::TotalSupply, &amount);
+    env.storage().instance().set(&DataKey::TotalSupply, &amount);
 }
 
 fn get_allowance(env: &Env, owner: &Address, spender: &Address) -> i128 {
@@ -188,6 +225,65 @@ impl TokenContract {
         Self::sub_balance(&env, &from, amount);
         Self::sub_supply(&env, amount);
 
+        // Update burn stats
+        let mut stats: BurnStats = env
+            .storage()
+            .instance()
+            .get(&DataKey::BurnStats)
+            .unwrap_or(BurnStats {
+                total_burned: 0,
+                burn_count: 0,
+            });
+        stats.total_burned = stats
+            .total_burned
+            .checked_add(amount)
+            .expect("arithmetic overflow");
+        stats.burn_count = stats.burn_count.checked_add(1).expect("arithmetic overflow");
+        env.storage()
+            .instance()
+            .set(&DataKey::BurnStats, &stats);
+
+        env.events()
+            .publish((BURN, symbol_short!("from"), from), amount);
+    }
+
+    pub fn burn_from(env: Env, spender: Address, from: Address, amount: i128) {
+        assert!(amount > 0, "Amount must be positive");
+        spender.require_auth();
+
+        let allowed = Self::allowance(env.clone(), from.clone(), spender.clone());
+        assert!(allowed >= amount, "Insufficient allowance");
+
+        let bal = Self::balance(env.clone(), from.clone());
+        assert!(bal >= amount, "Insufficient balance");
+
+        // Deduct allowance
+        env.storage().persistent().set(
+            &DataKey::Allowance(from.clone(), spender.clone()),
+            &(allowed.checked_sub(amount).expect("arithmetic overflow")),
+        );
+
+        Self::sub_balance(&env, &from, amount);
+        Self::sub_supply(&env, amount);
+
+        // Update burn stats
+        let mut stats: BurnStats = env
+            .storage()
+            .instance()
+            .get(&DataKey::BurnStats)
+            .unwrap_or(BurnStats {
+                total_burned: 0,
+                burn_count: 0,
+            });
+        stats.total_burned = stats
+            .total_burned
+            .checked_add(amount)
+            .expect("arithmetic overflow");
+        stats.burn_count = stats.burn_count.checked_add(1).expect("arithmetic overflow");
+        env.storage()
+            .instance()
+            .set(&DataKey::BurnStats, &stats);
+
         env.events()
             .publish((BURN, symbol_short!("from"), from), amount);
     }
@@ -206,8 +302,10 @@ impl TokenContract {
         Self::sub_balance(&env, &from, amount);
         Self::add_balance(&env, &to, amount);
 
-        env.events()
-            .publish((TRANSFER, symbol_short!("from"), from.clone()), (to, amount));
+        env.events().publish(
+            (TRANSFER, symbol_short!("from"), from.clone()),
+            (to, amount),
+        );
     }
 
     // -------------------------------------------------------------------------
@@ -222,10 +320,8 @@ impl TokenContract {
             .persistent()
             .set(&DataKey::Allowance(owner.clone(), spender.clone()), &amount);
 
-        env.events().publish(
-            (APPROVE, symbol_short!("owner"), owner),
-            (spender, amount),
-        );
+        env.events()
+            .publish((APPROVE, symbol_short!("owner"), owner), (spender, amount));
     }
 
     pub fn allowance(env: Env, owner: Address, spender: Address) -> i128 {
@@ -298,14 +394,21 @@ impl TokenContract {
         beneficiary.require_auth();
 
         let key = DataKey::Vesting(beneficiary.clone());
-        let mut schedule: VestingSchedule =
-            env.storage().persistent().get(&key).expect("No vesting schedule found");
+        let mut schedule: VestingSchedule = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .expect("No vesting schedule found");
 
-        let claimable =
-            Self::vested_amount(&schedule, env.ledger().sequence()).checked_sub(schedule.claimed).expect("arithmetic overflow");
+        let claimable = Self::vested_amount(&schedule, env.ledger().sequence())
+            .checked_sub(schedule.claimed)
+            .expect("arithmetic overflow");
         assert!(claimable > 0, "Nothing to claim yet");
 
-        schedule.claimed = schedule.claimed.checked_add(claimable).expect("arithmetic overflow");
+        schedule.claimed = schedule
+            .claimed
+            .checked_add(claimable)
+            .expect("arithmetic overflow");
         env.storage().persistent().set(&key, &schedule);
 
         Self::add_balance(&env, &beneficiary, claimable);
@@ -319,6 +422,294 @@ impl TokenContract {
         env.storage()
             .persistent()
             .get(&DataKey::Vesting(beneficiary))
+    }
+
+    pub fn get_burn_stats(env: Env) -> BurnStats {
+        env.storage()
+            .instance()
+            .get(&DataKey::BurnStats)
+            .unwrap_or(BurnStats {
+                total_burned: 0,
+                burn_count: 0,
+            })
+    }
+
+    // -------------------------------------------------------------------------
+    // Vesting V2 (multiple schedules, linear & step)
+    // -------------------------------------------------------------------------
+
+    pub fn create_vesting_v2(
+        env: Env,
+        admin: Address,
+        beneficiary: Address,
+        total_amount: i128,
+        cliff_ledger: u32,
+        end_ledger: u32,
+        vesting_type: u8, // 0 = linear, 1 = step
+        step_count: u32,
+    ) -> u32 {
+        admin.require_auth();
+        let stored_admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        assert!(admin == stored_admin, "Only admin can create vesting");
+        assert!(total_amount > 0, "Amount must be positive");
+        assert!(vesting_type <= 1, "Invalid vesting type");
+
+        let start_ledger = env.ledger().sequence();
+        assert!(cliff_ledger >= start_ledger, "Cliff must be >= start");
+        assert!(end_ledger > cliff_ledger, "End must be after cliff");
+
+        let count_key = DataKey::VestingScheduleCount(beneficiary.clone());
+        let schedule_id: u32 = env
+            .storage()
+            .persistent()
+            .get(&count_key)
+            .unwrap_or(0);
+
+        let schedule = VestingScheduleV2 {
+            id: schedule_id,
+            beneficiary: beneficiary.clone(),
+            total_amount,
+            start_ledger,
+            cliff_ledger,
+            end_ledger,
+            claimed: 0,
+            vesting_type,
+            step_count,
+        };
+
+        env.storage().persistent().set(
+            &DataKey::VestingV2(beneficiary.clone(), schedule_id),
+            &schedule,
+        );
+        env.storage()
+            .persistent()
+            .set(&count_key, &(schedule_id + 1));
+
+        schedule_id
+    }
+
+    pub fn claim_vesting_v2(env: Env, beneficiary: Address, schedule_id: u32) {
+        beneficiary.require_auth();
+
+        let key = DataKey::VestingV2(beneficiary.clone(), schedule_id);
+        let mut schedule: VestingScheduleV2 = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .expect("No vesting schedule found");
+
+        let claimable = Self::vested_amount_v2(&schedule, env.ledger().sequence())
+            .checked_sub(schedule.claimed)
+            .expect("arithmetic overflow");
+        assert!(claimable > 0, "Nothing to claim yet");
+
+        schedule.claimed = schedule
+            .claimed
+            .checked_add(claimable)
+            .expect("arithmetic overflow");
+        env.storage().persistent().set(&key, &schedule);
+
+        Self::add_balance(&env, &beneficiary, claimable);
+        Self::add_supply(&env, claimable);
+
+        env.events()
+            .publish((MINT, symbol_short!("to"), beneficiary), claimable);
+    }
+
+    pub fn get_vesting_v2(env: Env, beneficiary: Address, schedule_id: u32) -> Option<VestingScheduleV2> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::VestingV2(beneficiary, schedule_id))
+    }
+
+    pub fn get_vesting_analytics(env: Env) -> VestingAnalytics {
+        env.storage()
+            .instance()
+            .get(&DataKey::VestingAnalytics)
+            .unwrap_or(VestingAnalytics {
+                total_vested: 0,
+                total_claimed: 0,
+                active_schedules: 0,
+            })
+    }
+
+    // -------------------------------------------------------------------------
+    // Vesting Schedule Modification (governance)
+    // -------------------------------------------------------------------------
+
+    pub fn modify_vesting_v2(
+        env: Env,
+        admin: Address,
+        beneficiary: Address,
+        schedule_id: u32,
+        new_end_ledger: u32,
+    ) {
+        admin.require_auth();
+        let stored_admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        assert!(admin == stored_admin, "Only admin can modify vesting");
+
+        let key = DataKey::VestingV2(beneficiary.clone(), schedule_id);
+        let mut schedule: VestingScheduleV2 = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .expect("No vesting schedule found");
+
+        assert!(
+            new_end_ledger > schedule.cliff_ledger,
+            "New end must be after cliff"
+        );
+
+        schedule.end_ledger = new_end_ledger;
+        env.storage().persistent().set(&key, &schedule);
+    }
+
+    pub fn get_vesting_schedule_count(env: Env, beneficiary: Address) -> u32 {
+        env.storage()
+            .persistent()
+            .get(&DataKey::VestingScheduleCount(beneficiary))
+            .unwrap_or(0)
+    }
+
+    // -------------------------------------------------------------------------
+    // Airdrop
+    // -------------------------------------------------------------------------
+
+    pub fn create_airdrop(
+        env: Env,
+        admin: Address,
+        total_amount: i128,
+        expiry_ledger: u32,
+        merkle_root: [u8; 32],
+    ) -> u32 {
+        airdrop::create_airdrop(&env, &admin, total_amount, expiry_ledger, merkle_root)
+    }
+
+    pub fn claim_airdrop(
+        env: Env,
+        campaign_id: u32,
+        recipient: Address,
+        amount: i128,
+        proof: soroban_sdk::Vec<[u8; 32]>,
+    ) -> bool {
+        let claimed = airdrop::claim_airdrop(&env, campaign_id, &recipient, amount, proof);
+        if claimed {
+            Self::add_balance(&env, &recipient, amount);
+            Self::add_supply(&env, amount);
+        }
+        claimed
+    }
+
+    pub fn recover_unclaimed_airdrop(env: Env, admin: Address, campaign_id: u32) -> i128 {
+        airdrop::recover_unclaimed(&env, &admin, campaign_id)
+    }
+
+    pub fn get_airdrop_campaign(env: Env, campaign_id: u32) -> Option<airdrop::AirdropCampaign> {
+        airdrop::get_airdrop_campaign(&env, campaign_id)
+    }
+
+    pub fn has_claimed_airdrop(env: Env, campaign_id: u32, recipient: Address) -> bool {
+        airdrop::has_claimed(&env, campaign_id, &recipient)
+    }
+
+    // -------------------------------------------------------------------------
+    // Staking pool management
+    // -------------------------------------------------------------------------
+
+    /// Configure the staking reward rate (admin only). Rate is in basis points per ledger
+    /// e.g. 500 = 0.005% per ledger.
+    pub fn set_reward_rate(env: Env, admin: Address, rate: i128) {
+        admin.require_auth();
+        let stored_admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        assert!(admin == stored_admin, "Only admin can set reward rate");
+        assert!(rate >= 0, "Rate must be non-negative");
+        env.storage()
+            .instance()
+            .set(&staking::StakingKey::RewardRate, &rate);
+    }
+
+    /// Configure the early withdrawal penalty (admin only). Penalty in basis points.
+    pub fn set_early_withdrawal_penalty(env: Env, admin: Address, penalty: i128) {
+        admin.require_auth();
+        let stored_admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        assert!(admin == stored_admin, "Only admin can set penalty");
+        assert!(penalty >= 0 && penalty <= 10_000, "Penalty must be 0-10000 bps");
+        env.storage()
+            .instance()
+            .set(&staking::StakingKey::EarlyWithdrawalPenalty, &penalty);
+    }
+
+    /// Stake tokens. Locks `amount` from the caller's balance for `lock_periods`.
+    pub fn stake(env: Env, staker: Address, amount: i128, lock_periods: u32) {
+        assert!(amount > 0, "Stake amount must be positive");
+        let bal = Self::balance(env.clone(), staker.clone());
+        assert!(bal >= amount, "Insufficient balance to stake");
+
+        // Deduct from balance
+        Self::sub_balance(&env, &staker, amount);
+
+        staking::stake(&env, staker, amount, lock_periods);
+    }
+
+    /// Withdraw staked tokens. Pass `early = true` to withdraw before lock expiry (penalty applies).
+    pub fn unstake(env: Env, staker: Address, early: bool) {
+        let withdrawal_amount = staking::withdraw(&env, staker.clone(), early);
+        // Mint the withdrawal amount back to the staker
+        Self::add_balance(&env, &staker, withdrawal_amount);
+    }
+
+    /// Claim accumulated staking rewards without unstaking.
+    pub fn claim_staking_rewards(env: Env, staker: Address) {
+        let rewards = staking::claim_rewards(&env, staker.clone());
+        assert!(rewards > 0, "No rewards to claim");
+        Self::add_balance(&env, &staker, rewards);
+        Self::add_supply(&env, rewards);
+    }
+
+    /// Emergency withdrawal: admin can force-return staked tokens to a staker (no rewards, no penalty).
+    pub fn emergency_withdraw(env: Env, admin: Address, staker: Address) {
+        admin.require_auth();
+        let stored_admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        assert!(admin == stored_admin, "Only admin can emergency withdraw");
+
+        let record = staking::get_stake(&env, staker.clone())
+            .expect("No stake found for staker");
+
+        // Remove stake record and return principal only
+        env.storage()
+            .instance()
+            .remove(&staking::StakingKey::Stake(staker.clone()));
+
+        let total_staked: i128 = env
+            .storage()
+            .instance()
+            .get(&staking::StakingKey::TotalStaked)
+            .unwrap_or(0);
+        env.storage()
+            .instance()
+            .set(&staking::StakingKey::TotalStaked, &(total_staked - record.amount));
+
+        Self::add_balance(&env, &staker, record.amount);
+
+        env.events().publish(
+            (symbol_short!("emerg_wd"),),
+            (staker, record.amount),
+        );
+    }
+
+    /// Get a staker's current stake record.
+    pub fn get_stake(env: Env, staker: Address) -> Option<staking::StakeRecord> {
+        staking::get_stake(&env, staker)
+    }
+
+    /// Get total tokens currently staked in the pool.
+    pub fn get_total_staked(env: Env) -> i128 {
+        staking::get_total_staked(&env)
+    }
+
+    /// Calculate pending rewards for a staker without claiming.
+    pub fn get_pending_rewards(env: Env, staker: Address) -> i128 {
+        staking::calculate_rewards(&env, &staker)
     }
 
     // -------------------------------------------------------------------------
@@ -384,12 +775,73 @@ impl TokenContract {
         if current_ledger >= schedule.end_ledger {
             return schedule.total_amount;
         }
-        let elapsed = (current_ledger.checked_sub(schedule.start_ledger).expect("arithmetic overflow")) as i128;
-        let duration = (schedule.end_ledger.checked_sub(schedule.start_ledger).expect("arithmetic overflow")) as i128;
-        
-        schedule.total_amount
-            .checked_mul(elapsed).expect("arithmetic overflow")
-            .checked_div(duration).expect("arithmetic overflow")
+        let elapsed = (current_ledger
+            .checked_sub(schedule.start_ledger)
+            .expect("arithmetic overflow")) as i128;
+        let duration = (schedule
+            .end_ledger
+            .checked_sub(schedule.start_ledger)
+            .expect("arithmetic overflow")) as i128;
+
+        schedule
+            .total_amount
+            .checked_mul(elapsed)
+            .expect("arithmetic overflow")
+            .checked_div(duration)
+            .expect("arithmetic overflow")
+    }
+
+    fn vested_amount_v2(schedule: &VestingScheduleV2, current_ledger: u32) -> i128 {
+        if current_ledger < schedule.cliff_ledger {
+            return 0;
+        }
+        if current_ledger >= schedule.end_ledger {
+            return schedule.total_amount;
+        }
+
+        match schedule.vesting_type {
+            0 => {
+                // Linear vesting
+                let elapsed = (current_ledger
+                    .checked_sub(schedule.start_ledger)
+                    .expect("arithmetic overflow")) as i128;
+                let duration = (schedule
+                    .end_ledger
+                    .checked_sub(schedule.start_ledger)
+                    .expect("arithmetic overflow")) as i128;
+
+                schedule
+                    .total_amount
+                    .checked_mul(elapsed)
+                    .expect("arithmetic overflow")
+                    .checked_div(duration)
+                    .expect("arithmetic overflow")
+            }
+            1 => {
+                // Step vesting
+                if schedule.step_count == 0 {
+                    return schedule.total_amount;
+                }
+                let elapsed = (current_ledger
+                    .checked_sub(schedule.start_ledger)
+                    .expect("arithmetic overflow")) as u32;
+                let duration = schedule
+                    .end_ledger
+                    .checked_sub(schedule.start_ledger)
+                    .expect("arithmetic overflow");
+                let step_duration = duration.checked_div(schedule.step_count).unwrap_or(1);
+                let steps_completed = elapsed.checked_div(step_duration).unwrap_or(0);
+                let steps_completed = steps_completed.min(schedule.step_count);
+
+                schedule
+                    .total_amount
+                    .checked_mul(steps_completed as i128)
+                    .expect("arithmetic overflow")
+                    .checked_div(schedule.step_count as i128)
+                    .expect("arithmetic overflow")
+            }
+            _ => 0,
+        }
     }
 }
 
@@ -631,15 +1083,19 @@ mod tests {
     #[test]
     #[should_panic(expected = "arithmetic overflow")]
     fn test_overflow_protection() {
-        let (_, client, _) = setup();
-        let user = Address::generate(&client.env);
-        // Mint max i128 to user (if possible, but constrained by MAX_SUPPLY)
-        // Actually, we can just test if checked_add works.
-        // Since add_balance uses checked_add, we can try to add to a balance that would overflow if it wasn't for MAX_SUPPLY.
-        // But MAX_SUPPLY is smaller than i128::MAX.
-        // Let's test a case where we try to subtract more than balance (already tested by insufficient balance usually, but now it uses checked_sub)
-        client.mint(&user, &100);
-        client.burn(&user, &101);
+        let (env, client, admin) = setup();
+        let user = Address::generate(&env);
+        // Test that checked_sub in sub_balance panics with "arithmetic overflow"
+        // when trying to subtract more than balance
+        // We need to bypass the balance check by directly calling sub_balance
+        // Since we can't call private functions directly, we'll test a different scenario
+        // where overflow would occur in vesting calculations
+        set_ledger(&env, 10);
+        // Create a vesting with very large numbers that could overflow in calculation
+        client.create_vesting(&admin, &user, &i128::MAX, &10, &20);
+        set_ledger(&env, 15);
+        // This should trigger overflow in vested_amount calculation
+        client.claim_vesting(&user);
     }
 
     // ---- Double-init guard --------------------------------------------------
@@ -649,5 +1105,332 @@ mod tests {
     fn test_double_initialize_panics() {
         let (_, client, admin) = setup();
         client.initialize(&admin);
+    }
+
+    // ---- Overflow Protection Tests -------------------------------------------
+
+    #[test]
+    fn test_mint_exactly_max_supply() {
+        let (_, client, _) = setup();
+        let user = Address::generate(&client.env);
+        client.mint(&user, &MAX_SUPPLY);
+        assert_eq!(client.balance(&user), MAX_SUPPLY);
+        assert_eq!(client.total_supply(), MAX_SUPPLY);
+    }
+
+    #[test]
+    #[should_panic(expected = "Max supply exceeded")]
+    fn test_mint_one_above_max_supply_panics() {
+        let (_, client, _) = setup();
+        let user = Address::generate(&client.env);
+        client.mint(&user, &MAX_SUPPLY);
+        client.mint(&user, &1);
+    }
+
+    #[test]
+    #[should_panic(expected = "Max supply exceeded")]
+    fn test_mint_large_amount_exceeds_max_supply_panics() {
+        let (_, client, _) = setup();
+        let user = Address::generate(&client.env);
+        let large_amount = MAX_SUPPLY.checked_div(2).unwrap().checked_add(1).unwrap();
+        client.mint(&user, &large_amount);
+        client.mint(&user, &large_amount);
+    }
+
+    #[test]
+    fn test_transfer_does_not_overflow() {
+        let (_, client, _) = setup();
+        let alice = Address::generate(&client.env);
+        let bob = Address::generate(&client.env);
+        client.mint(&alice, &1000);
+        client.mint(&bob, &1000);
+        client.transfer(&alice, &bob, &500);
+        assert_eq!(client.balance(&alice), 500);
+        assert_eq!(client.balance(&bob), 1500);
+    }
+
+    #[test]
+    #[should_panic(expected = "Insufficient balance")]
+    fn test_transfer_more_than_balance_panics() {
+        let (_, client, _) = setup();
+        let alice = Address::generate(&client.env);
+        let bob = Address::generate(&client.env);
+        client.mint(&alice, &100);
+        client.transfer(&alice, &bob, &200);
+    }
+
+    #[test]
+    fn test_burn_from_with_allowance() {
+        let (_, client, _) = setup();
+        let owner = Address::generate(&client.env);
+        let spender = Address::generate(&client.env);
+        client.mint(&owner, &200);
+        client.approve(&owner, &spender, &150);
+        client.burn_from(&spender, &owner, &100);
+        assert_eq!(client.balance(&owner), 100);
+        assert_eq!(client.allowance(&owner, &spender), 50);
+        assert_eq!(client.total_supply(), 100);
+    }
+
+    #[test]
+    #[should_panic(expected = "Insufficient allowance")]
+    fn test_burn_from_exceeds_allowance_panics() {
+        let (_, client, _) = setup();
+        let owner = Address::generate(&client.env);
+        let spender = Address::generate(&client.env);
+        client.mint(&owner, &200);
+        client.approve(&owner, &spender, &50);
+        client.burn_from(&spender, &owner, &100);
+    }
+
+    #[test]
+    #[should_panic(expected = "Insufficient balance")]
+    fn test_burn_from_exceeds_balance_panics() {
+        let (_, client, _) = setup();
+        let owner = Address::generate(&client.env);
+        let spender = Address::generate(&client.env);
+        client.mint(&owner, &50);
+        client.approve(&owner, &spender, &100);
+        client.burn_from(&spender, &owner, &100);
+    }
+
+    #[test]
+    fn test_burn_stats_tracking() {
+        let (_, client, _) = setup();
+        let user = Address::generate(&client.env);
+        client.mint(&user, &1000);
+        client.burn(&user, &300);
+        client.burn(&user, &200);
+        let stats = client.get_burn_stats();
+        assert_eq!(stats.total_burned, 500);
+        assert_eq!(stats.burn_count, 2);
+    }
+
+    #[test]
+    fn test_burn_stats_with_burn_from() {
+        let (_, client, _) = setup();
+        let owner = Address::generate(&client.env);
+        let spender = Address::generate(&client.env);
+        client.mint(&owner, &500);
+        client.approve(&owner, &spender, &500);
+        client.burn(&owner, &100);
+        client.burn_from(&spender, &owner, &150);
+        let stats = client.get_burn_stats();
+        assert_eq!(stats.total_burned, 250);
+        assert_eq!(stats.burn_count, 2);
+    }
+
+    // ---- Vesting V2 (multiple schedules, linear & step) ---
+
+    #[test]
+    fn test_create_vesting_v2_linear() {
+        let (env, client, admin) = setup();
+        let instructor = Address::generate(&env);
+        set_ledger(&env, 10);
+        let schedule_id = client.create_vesting_v2(&admin, &instructor, &1000, &10, &30, &0, &0);
+        assert_eq!(schedule_id, 0);
+        let schedule = client.get_vesting_v2(&instructor, &schedule_id).unwrap();
+        assert_eq!(schedule.vesting_type, 0);
+    }
+
+    #[test]
+    fn test_create_vesting_v2_step() {
+        let (env, client, admin) = setup();
+        let instructor = Address::generate(&env);
+        set_ledger(&env, 10);
+        let schedule_id = client.create_vesting_v2(&admin, &instructor, &1000, &10, &30, &1, &4);
+        assert_eq!(schedule_id, 0);
+        let schedule = client.get_vesting_v2(&instructor, &schedule_id).unwrap();
+        assert_eq!(schedule.vesting_type, 1);
+        assert_eq!(schedule.step_count, 4);
+    }
+
+    #[test]
+    fn test_multiple_vesting_schedules() {
+        let (env, client, admin) = setup();
+        let instructor = Address::generate(&env);
+        set_ledger(&env, 10);
+        let id1 = client.create_vesting_v2(&admin, &instructor, &500, &10, &30, &0, &0);
+        let id2 = client.create_vesting_v2(&admin, &instructor, &500, &10, &30, &0, &0);
+        assert_eq!(id1, 0);
+        assert_eq!(id2, 1);
+    }
+
+    #[test]
+    fn test_claim_vesting_v2_linear() {
+        let (env, client, admin) = setup();
+        let instructor = Address::generate(&env);
+        set_ledger(&env, 10);
+        let schedule_id = client.create_vesting_v2(&admin, &instructor, &1000, &10, &30, &0, &0);
+        set_ledger(&env, 20);
+        client.claim_vesting_v2(&instructor, &schedule_id);
+        assert_eq!(client.balance(&instructor), 500);
+    }
+
+    #[test]
+    fn test_claim_vesting_v2_step() {
+        let (env, client, admin) = setup();
+        let instructor = Address::generate(&env);
+        set_ledger(&env, 10);
+        let schedule_id = client.create_vesting_v2(&admin, &instructor, &1000, &10, &30, &1, &4);
+        set_ledger(&env, 15);
+        client.claim_vesting_v2(&instructor, &schedule_id);
+        // After 5 ledgers out of 20, should be 1 step out of 4
+        assert_eq!(client.balance(&instructor), 250);
+    }
+
+    #[test]
+    #[should_panic(expected = "Invalid vesting type")]
+    fn test_invalid_vesting_type_panics() {
+        let (env, client, admin) = setup();
+        let instructor = Address::generate(&env);
+        set_ledger(&env, 10);
+        client.create_vesting_v2(&admin, &instructor, &1000, &10, &30, &2, &0);
+    }
+
+    #[test]
+    fn test_transfer_from_does_not_overflow() {
+        let (_, client, _) = setup();
+        let alice = Address::generate(&client.env);
+        let bob = Address::generate(&client.env);
+        let spender = Address::generate(&client.env);
+        client.mint(&alice, &1000);
+        client.approve(&alice, &spender, &500);
+        client.transfer_from(&spender, &alice, &bob, &300);
+        assert_eq!(client.balance(&alice), 700);
+        assert_eq!(client.balance(&bob), 300);
+        assert_eq!(client.allowance(&alice, &spender), 200);
+    }
+
+    #[test]
+    #[should_panic(expected = "Insufficient balance")]
+    fn test_transfer_from_exceeds_balance_panics() {
+        let (_, client, _) = setup();
+        let alice = Address::generate(&client.env);
+        let bob = Address::generate(&client.env);
+        let spender = Address::generate(&client.env);
+        client.mint(&alice, &100);
+        client.approve(&alice, &spender, &200);
+        client.transfer_from(&spender, &alice, &bob, &200);
+    }
+
+    // ---- Vesting Modification Tests ------------------------------------------
+
+    #[test]
+    fn test_modify_vesting_v2_extend_end_ledger() {
+        let (env, client, admin) = setup();
+        let instructor = Address::generate(&env);
+        set_ledger(&env, 10);
+        let schedule_id = client.create_vesting_v2(&admin, &instructor, &1000, &10, &30, &0, &0);
+        
+        // Modify to extend end ledger
+        client.modify_vesting_v2(&admin, &instructor, &schedule_id, &50);
+        
+        let schedule = client.get_vesting_v2(&instructor, &schedule_id).unwrap();
+        assert_eq!(schedule.end_ledger, 50);
+    }
+
+    #[test]
+    #[should_panic(expected = "Only admin can modify vesting")]
+    fn test_non_admin_cannot_modify_vesting() {
+        let (env, client, admin) = setup();
+        let instructor = Address::generate(&env);
+        let rando = Address::generate(&env);
+        set_ledger(&env, 10);
+        let schedule_id = client.create_vesting_v2(&admin, &instructor, &1000, &10, &30, &0, &0);
+        
+        client.modify_vesting_v2(&rando, &instructor, &schedule_id, &50);
+    }
+
+    #[test]
+    #[should_panic(expected = "New end must be after cliff")]
+    fn test_modify_vesting_invalid_end_ledger_panics() {
+        let (env, client, admin) = setup();
+        let instructor = Address::generate(&env);
+        set_ledger(&env, 10);
+        let schedule_id = client.create_vesting_v2(&admin, &instructor, &1000, &10, &30, &0, &0);
+        
+        client.modify_vesting_v2(&admin, &instructor, &schedule_id, &5);
+    }
+
+    #[test]
+    fn test_get_vesting_schedule_count() {
+        let (env, client, admin) = setup();
+        let instructor = Address::generate(&env);
+        set_ledger(&env, 10);
+        
+        assert_eq!(client.get_vesting_schedule_count(&instructor), 0);
+        
+        client.create_vesting_v2(&admin, &instructor, &500, &10, &30, &0, &0);
+        assert_eq!(client.get_vesting_schedule_count(&instructor), 1);
+        
+        client.create_vesting_v2(&admin, &instructor, &500, &10, &30, &0, &0);
+        assert_eq!(client.get_vesting_schedule_count(&instructor), 2);
+    }
+
+    // ---- Vesting Overflow Tests ----------------------------------------------
+
+    #[test]
+    fn test_vesting_claim_does_not_overflow() {
+        let (env, client, admin) = setup();
+        let instructor = Address::generate(&env);
+        set_ledger(&env, 10);
+        client.create_vesting(&admin, &instructor, &1000, &10, &30);
+        set_ledger(&env, 20);
+        client.claim_vesting(&instructor);
+        assert_eq!(client.balance(&instructor), 500);
+        assert_eq!(client.total_supply(), 500);
+    }
+
+    #[test]
+    fn test_vesting_full_claim_does_not_overflow() {
+        let (env, client, admin) = setup();
+        let instructor = Address::generate(&env);
+        set_ledger(&env, 10);
+        client.create_vesting(&admin, &instructor, &1000, &10, &30);
+        set_ledger(&env, 30);
+        client.claim_vesting(&instructor);
+        assert_eq!(client.balance(&instructor), 1000);
+        assert_eq!(client.total_supply(), 1000);
+    }
+
+    #[test]
+    fn test_multiple_vesting_claims_within_max_supply() {
+        let (env, client, admin) = setup();
+        let instructor1 = Address::generate(&env);
+        let instructor2 = Address::generate(&env);
+        set_ledger(&env, 10);
+
+        // Create two vesting schedules that together stay within MAX_SUPPLY
+        let half_supply = MAX_SUPPLY.checked_div(2).unwrap();
+        client.create_vesting(&admin, &instructor1, &half_supply, &10, &30);
+        client.create_vesting(&admin, &instructor2, &half_supply, &10, &30);
+
+        set_ledger(&env, 30);
+        client.claim_vesting(&instructor1);
+        client.claim_vesting(&instructor2);
+
+        assert_eq!(client.balance(&instructor1), half_supply);
+        assert_eq!(client.balance(&instructor2), half_supply);
+        assert_eq!(client.total_supply(), MAX_SUPPLY);
+    }
+
+    #[test]
+    #[should_panic(expected = "Max supply exceeded")]
+    fn test_multiple_vesting_claims_exceed_max_supply_panics() {
+        let (env, client, admin) = setup();
+        let instructor1 = Address::generate(&env);
+        let instructor2 = Address::generate(&env);
+        set_ledger(&env, 10);
+
+        // Create two vesting schedules that together exceed MAX_SUPPLY
+        let half_supply = MAX_SUPPLY.checked_div(2).unwrap();
+        let excess = half_supply.checked_add(1).unwrap();
+        client.create_vesting(&admin, &instructor1, &half_supply, &10, &30);
+        client.create_vesting(&admin, &instructor2, &excess, &10, &30);
+
+        set_ledger(&env, 30);
+        client.claim_vesting(&instructor1);
+        client.claim_vesting(&instructor2);
     }
 }

@@ -6,6 +6,7 @@ import { ConfigModule, ConfigService } from '@nestjs/config';
 import { UsersModule } from '../users/users.module';
 import { MailModule } from '../mail/mail.module';
 import { AuthService } from './auth.service';
+import { StellarAuthService } from './stellar-auth.service';
 import { AuthController } from './auth.controller';
 import { JwtStrategy } from './jwt.strategy';
 import { JwtAuthGuard } from './jwt-auth.guard';
@@ -13,16 +14,20 @@ import { RolesGuard } from './roles.guard';
 import { PasswordResetToken } from './password-reset-token.entity';
 import { RefreshToken } from './refresh-token.entity';
 import { ApiKey } from './api-key.entity';
+import { TokenBlacklist } from './token-blacklist.entity';
+import { TokenBlacklistService } from './token-blacklist.service';
 import { EncryptionService } from '../common/encryption.service';
 import { ApiKeyStrategy } from './api-key.strategy';
 import { ApiKeyAuthGuard } from './api-key-auth.guard';
+import { AuditModule } from '../audit/audit.module';
 
 @Module({
   imports: [
     UsersModule,
     MailModule,
     PassportModule,
-    TypeOrmModule.forFeature([PasswordResetToken, RefreshToken, ApiKey]),
+    AuditModule,
+    TypeOrmModule.forFeature([PasswordResetToken, RefreshToken, ApiKey, TokenBlacklist]),
     JwtModule.registerAsync({
       imports: [ConfigModule],
       inject: [ConfigService],
@@ -32,8 +37,18 @@ import { ApiKeyAuthGuard } from './api-key-auth.guard';
       }),
     }),
   ],
-  providers: [AuthService, JwtStrategy, JwtAuthGuard, RolesGuard, EncryptionService, ApiKeyStrategy, ApiKeyAuthGuard],
+  providers: [
+    AuthService,
+    StellarAuthService,
+    JwtStrategy,
+    JwtAuthGuard,
+    RolesGuard,
+    EncryptionService,
+    ApiKeyStrategy,
+    ApiKeyAuthGuard,
+    TokenBlacklistService,
+  ],
   controllers: [AuthController],
-  exports: [JwtAuthGuard, RolesGuard, ApiKeyAuthGuard],
+  exports: [JwtAuthGuard, RolesGuard, ApiKeyAuthGuard, TokenBlacklistService],
 })
 export class AuthModule {}
